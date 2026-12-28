@@ -1083,22 +1083,187 @@ int pclose(FILE *stream)
 
 /* -----------------------------------------------------------------------
  * C99 formatted I/O -- vsnprintf / snprintf not in SAS/C 6.58
- * Use vsprintf with a length estimate (works if caller provides enough space)
+ *
+ * vsprintf() knows no limit, and quickjs.c relies on one: it formats
+ * messages and stack traces, with addresses of any length in them, into
+ * small buffers on the stack.  So text is copied here, and only one number
+ * at a time goes to vsprintf(), into a buffer that is large enough for it.
+ *
+ * Returns the length that the whole text has, as C99 wants: dbuf_printf()
+ * sees from it that it needs a larger buffer.
  * --------------------------------------------------------------------- */
 #include <stdarg.h>
 #include <stdio.h>
 
+#define FMT_WIDTH 400           /* largest width and precision of a number */
+#define FMT_NUM   (309 + 1 + FMT_WIDTH + 20)
+
+struct FmtOut
+{
+    char *buf;
+    unsigned int pos;           /* goes on counting past max */
+    unsigned int max;
+};
+
+static void fmt_put(struct FmtOut *o, const char *s, int len)
+{
+    while (len-- > 0) {
+        if (o->pos < o->max)
+            o->buf[o->pos] = *s;
+        o->pos++;
+        s++;
+    }
+}
+
+static void fmt_pad(struct FmtOut *o, int len)
+{
+    while (len-- > 0)
+        fmt_put(o, " ", 1);
+}
+
 int vsnprintf(char *buf, unsigned int n, const char *fmt, va_list ap)
 {
-    /* SAS/C vsprintf doesn't respect size; truncate after */
-    int r;
-    if (n == 0) return 0;
-    r = vsprintf(buf, fmt, ap);
-    if (r >= (int)n) {
-        buf[n-1] = '\0';
-        r = (int)n - 1;
+    struct FmtOut o;
+    char num[FMT_NUM];
+    char spec[40];
+    char flags[6];
+    const char *text;
+    const char *start;
+    char c;
+    int nflags, left, width, prec, longs, len;
+
+    o.buf = buf;
+    o.pos = 0;
+    o.max = n > 0 ? n - 1 : 0;
+
+    while (*fmt != '\0') {
+        if (*fmt != '%') {
+            fmt_put(&o, fmt++, 1);
+            continue;
+        }
+        start = fmt++;
+        nflags = left = longs = 0;
+        width = 0;
+        prec = -1;
+        while (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#' ||
+               *fmt == '0') {
+            if (*fmt == '-')
+                left = 1;
+            if (nflags < 5)
+                flags[nflags++] = *fmt;
+            fmt++;
+        }
+        flags[nflags] = '\0';
+        if (*fmt == '*') {
+            width = va_arg(ap, int);
+            fmt++;
+            if (width < 0) {
+                width = -width;
+                if (!left) {
+                    left = 1;
+                    if (nflags == 5)
+                        nflags--;
+                    flags[nflags++] = '-';
+                    flags[nflags] = '\0';
+                }
+            }
+        } else {
+            while (*fmt >= '0' && *fmt <= '9') {
+                if (width < 100000)
+                    width = width * 10 + (*fmt - '0');
+                fmt++;
+            }
+        }
+        if (*fmt == '.') {
+            fmt++;
+            prec = 0;
+            if (*fmt == '*') {
+                prec = va_arg(ap, int);
+                fmt++;
+            } else {
+                while (*fmt >= '0' && *fmt <= '9') {
+                    if (prec < 100000)
+                        prec = prec * 10 + (*fmt - '0');
+                    fmt++;
+                }
+            }
+        }
+        for (;;) {
+            if (*fmt == 'l')
+                longs++;
+            else if (*fmt != 'h' && *fmt != 'z' && *fmt != 't' &&
+                     *fmt != 'j' && *fmt != 'L')
+                break;
+            fmt++;
+        }
+        c = *fmt;
+        if (c != '\0')
+            fmt++;
+
+        switch (c) {
+        case 's':
+            text = va_arg(ap, const char *);
+            if (text == NULL)
+                text = "(null)";
+            for (len = 0; (prec < 0 || len < prec) && text[len] != '\0'; len++)
+                ;
+            if (!left)
+                fmt_pad(&o, width - len);
+            fmt_put(&o, text, len);
+            if (left)
+                fmt_pad(&o, width - len);
+            break;
+        case 'c':
+            num[0] = (char)va_arg(ap, int);
+            if (!left)
+                fmt_pad(&o, width - 1);
+            fmt_put(&o, num, 1);
+            if (left)
+                fmt_pad(&o, width - 1);
+            break;
+        case '%':
+            fmt_put(&o, "%", 1);
+            break;
+        case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': case 'p':
+        case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
+        case 'a': case 'A':
+            if (width > FMT_WIDTH)
+                width = FMT_WIDTH;
+            if (prec > FMT_WIDTH)
+                prec = FMT_WIDTH;
+            /* The same conversion with its numbers written out */
+            len = sprintf(spec, "%%%s", flags);
+            if (width > 0)
+                len += sprintf(spec + len, "%d", width);
+            if (prec >= 0)
+                len += sprintf(spec + len, ".%d", prec);
+            if (longs >= 2)
+                spec[len++] = 'l';
+            if (longs >= 1)
+                spec[len++] = 'l';
+            spec[len++] = c;
+            spec[len] = '\0';
+            len = vsprintf(num, spec, ap);
+            /* vsprintf() had a copy of ap: step over what it took.  An int
+             * and a long have the same size, a long long that of two. */
+            if (c == 'e' || c == 'E' || c == 'f' || c == 'F' || c == 'g' ||
+                c == 'G' || c == 'a' || c == 'A') {
+                (void)va_arg(ap, double);
+            } else {
+                (void)va_arg(ap, long);
+                if (longs >= 2)
+                    (void)va_arg(ap, long);
+            }
+            fmt_put(&o, num, len);
+            break;
+        default:                /* not known: as it stands */
+            fmt_put(&o, start, (int)(fmt - start));
+            break;
+        }
     }
-    return r;
+    if (n > 0)
+        buf[o.pos < n ? o.pos : n - 1] = '\0';
+    return (int)o.pos;
 }
 
 int snprintf(char *buf, unsigned int n, const char *fmt, ...)

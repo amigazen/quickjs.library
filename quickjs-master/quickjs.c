@@ -348,6 +348,7 @@ struct JSRuntime {
     uint32_t *atom_hash;
     JSAtomStruct **atom_array;
     int atom_free_index; /* 0 = none */
+    JSString *char_strings[256]; /* of one character, NULL = not used yet */
 
     JSClassID js_class_id_alloc; /* counter for user defined classes */
     int class_count;    /* size of class_array */
@@ -716,7 +717,9 @@ struct JSString {
     uint32_t hash : 28;
     uint32_t kind : 2;
     uint32_t atom_type : 2; /* != 0 if atom, JS_ATOM_TYPE_x */
-    uint32_t hash_next; /* atom_index for JS_ATOM_TYPE_SYMBOL */
+    uint32_t hash_next; /* atom_index for JS_ATOM_TYPE_SYMBOL; when
+                           atom_type = 0: 0, or the characters that there is
+                           room for (js_append_string) */
     JSWeakRefRecord *first_weak_ref;
 #ifdef ENABLE_DUMPS /* JS_DUMP_LEAKS */
     struct list_head link; /* string list */
@@ -892,6 +895,7 @@ typedef struct JSFunctionBytecode {
     int line_num;
     int col_num;
     int source_len;
+    int source_pos; /* offset of 'source' in the text of the script */
     int pc2line_len;
     uint8_t *pc2line_buf;
     char *source;
@@ -2524,6 +2528,12 @@ void JS_FreeRuntime(JSRuntime *rt)
         js_free_rt(rt, e);
     }
     init_list_head(&rt->job_list);
+
+    for(i = 0; i < countof(rt->char_strings); i++) {
+        if (rt->char_strings[i] != NULL)
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, rt->char_strings[i]));
+        rt->char_strings[i] = NULL;
+    }
 
     JS_RunGC(rt);
 
@@ -4190,8 +4200,28 @@ static JSValue js_new_string16_len(JSContext *ctx, const uint16_t *buf, int len)
 static JSValue js_new_string_char(JSContext *ctx, uint16_t c)
 {
     if (c < 0x100) {
+        JSRuntime *rt = ctx->rt;
+        JSValue val;
+        JSAtom atom;
         char ch8 = c;
-        return js_new_string8_len(ctx, &ch8, 1);
+
+        if (rt->char_strings[c] != NULL)
+            return js_dup(JS_MKPTR(JS_TAG_STRING, rt->char_strings[c]));
+        val = js_new_string8_len(ctx, &ch8, 1);
+        if (JS_IsException(val))
+            return val;
+        if (c < '0' || c > '9') {
+            /* As an atom it is also quick to use as a property name. */
+            atom = JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
+            if (atom == JS_ATOM_NULL)
+                return JS_EXCEPTION;
+            val = JS_AtomToString(ctx, atom);
+            JS_FreeAtom(ctx, atom);
+            if (JS_IsException(val))
+                return val;
+        }
+        rt->char_strings[c] = JS_VALUE_GET_STRING(js_dup(val));
+        return val;
     } else {
         uint16_t ch16 = c;
         return js_new_string16_len(ctx, &ch16, 1);
@@ -4211,6 +4241,8 @@ static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
     if (len <= 0) {
         return js_empty_string(ctx->rt);
     }
+    if (len == 1)
+        return js_new_string_char(ctx, string_get(p, start));
     if (len > (JS_STRING_SLICE_LEN_MAX >> p->is_wide_char)) {
         if (p->kind == JS_STRING_KIND_SLICE) {
             slice = (void *)&p[1];
@@ -5361,7 +5393,8 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
     if (p2->len == 0) {
         goto ret_op1;
     }
-    if (p1->header.ref_count == 1 && p1->is_wide_char == p2->is_wide_char
+    if (p1->header.ref_count == 1 && p1->atom_type == 0
+    &&  p1->kind == JS_STRING_KIND_NORMAL && p1->is_wide_char == p2->is_wide_char
     &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {
         /* Concatenate in place in available space at the end of p1 */
         if (p1->is_wide_char) {
@@ -5380,6 +5413,78 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
     JS_FreeValue(ctx, op1);
     JS_FreeValue(ctx, op2);
     return ret;
+}
+
+/* Shorter ones are as fast to copy. */
+#define JS_STRING_APPEND_MIN  24
+/* Longer ones become ropes, so that no more than this is ever copied. */
+#define JS_STRING_APPEND_MAX  (1 << 20)
+#define JS_STRING_CAN_APPEND(v1, v2)                    \
+    (JS_VALUE_GET_TAG(v1) == JS_TAG_STRING &&           \
+     JS_VALUE_GET_TAG(v2) == JS_TAG_STRING &&           \
+     JS_VALUE_GET_STRING(v1)->len >= JS_STRING_APPEND_MIN)
+
+/* s += x without a copy of s each time: op2 is added at the end of the string
+   *dst, which then has some room for the next one. 'var' (or NULL) is where
+   the same string is and where the result will be written next; it is
+   undefined until then. Nobody else may have the string. Return false when
+   nothing was done, else op2 is freed. */
+static no_inline bool js_append_string(JSContext *ctx, JSValue *dst,
+                                       JSValue op2, JSValue *var)
+{
+    JSString *p1, *p2, *p;
+    uint32_t len, size;
+
+    p1 = JS_VALUE_GET_STRING(*dst);
+    p2 = JS_VALUE_GET_STRING(op2);
+    if (var != NULL) {
+        if (JS_VALUE_GET_TAG(*var) != JS_TAG_STRING ||
+            JS_VALUE_GET_STRING(*var) != p1 || p1->header.ref_count != 2)
+            return false;
+    } else if (p1->header.ref_count != 1) {
+        return false;
+    }
+    if (p1->atom_type != 0 || p1->kind != JS_STRING_KIND_NORMAL || p1 == p2 ||
+        (p2->is_wide_char && !p1->is_wide_char) ||
+        p2->len > JS_STRING_APPEND_MAX || p1->len > JS_STRING_APPEND_MAX)
+        return false;
+    len = p1->len + p2->len;
+    if (len > p1->hash_next) {
+        /* a long one that is added to for the first time, by a lot */
+        if (p1->hash_next == 0 && p1->len > JS_STRING_ROPE_SHORT2_LEN &&
+            p2->len > JS_STRING_ROPE_SHORT_LEN)
+            return false;
+        size = len + (len >> 1);
+#ifdef ENABLE_DUMPS /* JS_DUMP_LEAKS */
+        list_del(&p1->link);
+#endif
+        p = js_realloc_rt(ctx->rt, p1, sizeof(JSString) +
+                          ((size_t)size << p1->is_wide_char) + 1 -
+                          p1->is_wide_char);
+        if (p != NULL) {
+            p1 = p;
+            p1->hash_next = size;
+        }
+#ifdef ENABLE_DUMPS /* JS_DUMP_LEAKS */
+        list_add_tail(&p1->link, &ctx->rt->string_list);
+#endif
+        if (p == NULL)
+            return false;
+    }
+    if (p1->is_wide_char) {
+        copy_str16(str16(p1) + p1->len, p2, 0, p2->len);
+    } else {
+        memcpy(str8(p1) + p1->len, str8(p2), p2->len);
+        str8(p1)[len] = '\0';
+    }
+    p1->len = len;
+    if (var != NULL) {
+        *var = JS_UNDEFINED;
+        p1->header.ref_count = 1;
+    }
+    *dst = JS_MKPTR(JS_TAG_STRING, p1);
+    JS_FreeValue(ctx, op2);
+    return true;
 }
 
 /* op1 and op2 are converted to strings. For convenience, op1 or op2 =
@@ -6767,6 +6872,75 @@ static inline JSShapeProperty *find_own_property(JSProperty **ppr,
     return NULL;
 }
 
+/* The object's own plain property where the string 'v' is, or NULL */
+static JSValue *js_append_property(JSValueConst obj, JSAtom atom,
+                                   JSValueConst v)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_STRING(v)->header.ref_count != 2)
+        return NULL;
+    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(obj), atom);
+    if (prs == NULL ||
+        (prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE)) != JS_PROP_WRITABLE)
+        return NULL;
+    return &pr->u.value;
+}
+
+/* OP_add of two strings: when the instruction at pc writes the sum to where
+   the first one came from (s += f(), this.s += x), append in place. */
+static no_inline bool js_append_next(JSContext *ctx, JSValue *sp,
+                                     const uint8_t *pc, JSValue *var_buf,
+                                     JSValue *arg_buf, JSVarRef **var_refs)
+{
+    JSValue *var;
+
+    switch(*pc) {
+    case OP_put_loc0:
+    case OP_put_loc1:
+    case OP_put_loc2:
+    case OP_put_loc3:
+        var = &var_buf[*pc - OP_put_loc0];
+        break;
+    case OP_put_loc8:
+        var = &var_buf[pc[1]];
+        break;
+    case OP_put_loc:
+    case OP_put_loc_check:
+        var = &var_buf[get_u16(pc + 1)];
+        break;
+    case OP_put_arg0:
+    case OP_put_arg1:
+    case OP_put_arg2:
+    case OP_put_arg3:
+        var = &arg_buf[*pc - OP_put_arg0];
+        break;
+    case OP_put_arg:
+        var = &arg_buf[get_u16(pc + 1)];
+        break;
+    case OP_put_var_ref0:
+    case OP_put_var_ref1:
+    case OP_put_var_ref2:
+    case OP_put_var_ref3:
+        var = var_refs[*pc - OP_put_var_ref0]->pvalue;
+        break;
+    case OP_put_var_ref:
+    case OP_put_var_ref_check:
+        var = var_refs[get_u16(pc + 1)]->pvalue;
+        break;
+    case OP_put_field:
+        var = js_append_property(sp[-3], get_u32(pc + 1), sp[-2]);
+        if (var == NULL)
+            return false;
+        break;
+    default:
+        return false;
+    }
+    return js_append_string(ctx, &sp[-2], sp[-1], var);
+}
+
 static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
 {
     if (var_ref) {
@@ -7097,7 +7271,14 @@ void JS_FreeValueRT(JSRuntime *rt, JSValue v)
 
 void JS_FreeValue(JSContext *ctx, JSValue v)
 {
-    JS_FreeValueRT(ctx->rt, v);
+    /* As JS_FreeValueRT(), without passing the value on: it is called for
+     * nearly every value a script touches. */
+    if (JS_VALUE_HAS_REF_COUNT(v)) {
+        JSRefCountHeader *p = (JSRefCountHeader *)JS_VALUE_GET_PTR(v);
+        if (--p->ref_count <= 0) {
+            js_free_value_rt(ctx->rt, v);
+        }
+    }
 }
 
 /* garbage collection */
@@ -9814,6 +9995,66 @@ JSAtom JS_ValueToAtom(JSContext *ctx, JSValueConst val)
     return JS_ValueToAtomInternal(ctx, val, /*flags*/0);
 }
 
+/*
+ * The elements of typed arrays are kept with their low byte first on every
+ * machine.  The specification leaves the order open, but no page expects any
+ * other: Emscripten's modules read the memory of WebAssembly, which is little
+ * endian by definition, through Int32Array and its like.  JS_TA_SWAP can be
+ * defined as 1 to try the swapping code on a little endian machine.
+ */
+#ifndef JS_TA_SWAP
+#if defined(__SASC) || defined(AMIGA) || defined(__amigaos__) || defined(_M68K) || defined(__m68k__)
+#define JS_TA_SWAP 1
+#elif defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+#define JS_TA_SWAP (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#else
+#define JS_TA_SWAP is_be()
+#endif
+#endif
+
+static inline uint16_t ta_u16(uint16_t v)
+{
+    return JS_TA_SWAP ? bswap16(v) : v;
+}
+
+static inline uint32_t ta_u32(uint32_t v)
+{
+    return JS_TA_SWAP ? bswap32(v) : v;
+}
+
+static inline uint64_t ta_u64(uint64_t v)
+{
+    return JS_TA_SWAP ? bswap64(v) : v;
+}
+
+static inline float ta_get_f32(const void *ptr)
+{
+    union { float f; uint32_t u; } v;
+    v.u = ta_u32(*(const uint32_t *)ptr);
+    return v.f;
+}
+
+static inline double ta_get_f64(const void *ptr)
+{
+    JSFloat64Union v;
+    v.u64 = ta_u64(*(const uint64_t *)ptr);
+    return v.d;
+}
+
+static inline void ta_set_f32(void *ptr, double d)
+{
+    union { float f; uint32_t u; } v;
+    v.f = d;
+    *(uint32_t *)ptr = ta_u32(v.u);
+}
+
+static inline void ta_set_f64(void *ptr, double d)
+{
+    JSFloat64Union v;
+    v.d = d;
+    *(uint64_t *)ptr = ta_u64(v.u64);
+}
+
 static bool js_get_fast_array_element(JSContext *ctx, JSObject *p,
                                       uint32_t idx, JSValue *pval)
 {
@@ -9838,39 +10079,39 @@ static bool js_get_fast_array_element(JSContext *ctx, JSObject *p,
         return true;
     case JS_CLASS_INT16_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_int32(p->u.array.u.int16_ptr[idx]);
+        *pval = js_int32((int16_t)ta_u16(p->u.array.u.uint16_ptr[idx]));
         return true;
     case JS_CLASS_UINT16_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_int32(p->u.array.u.uint16_ptr[idx]);
+        *pval = js_int32(ta_u16(p->u.array.u.uint16_ptr[idx]));
         return true;
     case JS_CLASS_INT32_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_int32(p->u.array.u.int32_ptr[idx]);
+        *pval = js_int32((int32_t)ta_u32(p->u.array.u.uint32_ptr[idx]));
         return true;
     case JS_CLASS_UINT32_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_uint32(p->u.array.u.uint32_ptr[idx]);
+        *pval = js_uint32(ta_u32(p->u.array.u.uint32_ptr[idx]));
         return true;
     case JS_CLASS_BIG_INT64_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = JS_NewBigInt64(ctx, p->u.array.u.int64_ptr[idx]);
+        *pval = JS_NewBigInt64(ctx, (int64_t)ta_u64(p->u.array.u.uint64_ptr[idx]));
         return true;
     case JS_CLASS_BIG_UINT64_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = JS_NewBigUint64(ctx, p->u.array.u.uint64_ptr[idx]);
+        *pval = JS_NewBigUint64(ctx, ta_u64(p->u.array.u.uint64_ptr[idx]));
         return true;
     case JS_CLASS_FLOAT16_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_float64(fromfp16(p->u.array.u.fp16_ptr[idx]));
+        *pval = js_float64(fromfp16(ta_u16(p->u.array.u.fp16_ptr[idx])));
         return true;
     case JS_CLASS_FLOAT32_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_float64(p->u.array.u.float_ptr[idx]);
+        *pval = js_float64(ta_get_f32(&p->u.array.u.float_ptr[idx]));
         return true;
     case JS_CLASS_FLOAT64_ARRAY:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_float64(p->u.array.u.double_ptr[idx]);
+        *pval = js_float64(ta_get_f64(&p->u.array.u.double_ptr[idx]));
         return true;
     default:
         return false;
@@ -10694,7 +10935,7 @@ static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                 goto ta_immutable;
             if (unlikely(idx >= (uint32_t)p->u.array.count))
                 goto ta_out_of_bound;
-            p->u.array.u.uint16_ptr[idx] = v;
+            p->u.array.u.uint16_ptr[idx] = ta_u16(v);
             break;
         case JS_CLASS_INT32_ARRAY:
         case JS_CLASS_UINT32_ARRAY:
@@ -10704,7 +10945,7 @@ static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                 goto ta_immutable;
             if (unlikely(idx >= (uint32_t)p->u.array.count))
                 goto ta_out_of_bound;
-            p->u.array.u.uint32_ptr[idx] = v;
+            p->u.array.u.uint32_ptr[idx] = ta_u32(v);
             break;
         case JS_CLASS_BIG_INT64_ARRAY:
         case JS_CLASS_BIG_UINT64_ARRAY:
@@ -10717,7 +10958,7 @@ static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                     goto ta_immutable;
                 if (unlikely(idx >= (uint32_t)p->u.array.count))
                     goto ta_out_of_bound;
-                p->u.array.u.uint64_ptr[idx] = v;
+                p->u.array.u.uint64_ptr[idx] = ta_u64(v);
             }
             break;
         case JS_CLASS_FLOAT16_ARRAY:
@@ -10727,7 +10968,7 @@ static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                 goto ta_immutable;
             if (unlikely(idx >= (uint32_t)p->u.array.count))
                 goto ta_out_of_bound;
-            p->u.array.u.fp16_ptr[idx] = tofp16(d);
+            p->u.array.u.fp16_ptr[idx] = ta_u16(tofp16(d));
             break;
         case JS_CLASS_FLOAT32_ARRAY:
             if (JS_ToFloat64Free(ctx, &d, val))
@@ -10736,7 +10977,7 @@ static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                 goto ta_immutable;
             if (unlikely(idx >= (uint32_t)p->u.array.count))
                 goto ta_out_of_bound;
-            p->u.array.u.float_ptr[idx] = d;
+            ta_set_f32(&p->u.array.u.float_ptr[idx], d);
             break;
         case JS_CLASS_FLOAT64_ARRAY:
             if (JS_ToFloat64Free(ctx, &d, val)) {
@@ -10758,7 +10999,7 @@ static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                         return JS_ThrowTypeErrorOrFalse(ctx, flags, "out-of-bound numeric index");
                 return true; /* per spec: no OOB exception */
             }
-            p->u.array.u.double_ptr[idx] = d;
+            ta_set_f64(&p->u.array.u.double_ptr[idx], d);
             break;
         default:
             goto slow_path;
@@ -17896,6 +18137,11 @@ static bool needs_backtrace(JSValue exc)
     return !find_own_property1(p, JS_ATOM_stack);
 }
 
+/* Built-in functions do not need the interpreter's large stack frame. */
+#define JS_IS_C_FUNCTION(v)                                             \
+    (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT &&                            \
+     JS_VALUE_GET_OBJ(v)->ob1.hflags.class_id == JS_CLASS_C_FUNCTION)
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 #ifdef QJS_INTERP_ONE_TABLE
 /* r2(c): compile only the interpreter loop without the optimizer pass that splits the
@@ -18540,9 +18786,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
-                                          JS_UNDEFINED, call_argc,
-                                          vc(call_argv), 0);
+                if (JS_IS_C_FUNCTION(call_argv[-1])) {
+                    if (js_poll_interrupts(ctx))
+                        goto exception;
+                    ret_val = js_call_c_function(ctx, call_argv[-1],
+                                                 call_argv[-2], call_argc,
+                                                 vc(call_argv), 0);
+                } else {
+                    ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
+                                              JS_UNDEFINED, call_argc,
+                                              vc(call_argv), 0);
+                }
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call_method)
@@ -20049,6 +20303,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                         JS_VALUE_GET_FLOAT64(op2));
                     JS_X87_FPCW_RESTORE(fpcw);
                     sp--;
+                } else if (JS_STRING_CAN_APPEND(op1, op2) &&
+                           js_append_next(ctx, sp, pc, var_buf, arg_buf,
+                                          var_refs)) {
+                    sp--;
                 } else {
                     sf->cur_pc = pc;
                     if (js_add_slow(ctx, sp))
@@ -20084,6 +20342,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         *pv = __JS_NewFloat64((double)r);
                     else
                         *pv = js_int32(r);
+                    sp--;
+                } else if (JS_STRING_CAN_APPEND(*pv, sp[-1]) &&
+                           js_append_string(ctx, pv, sp[-1], NULL)) {
                     sp--;
                 } else if (JS_VALUE_GET_TAG(*pv) == JS_TAG_STRING) {
                     JSValue op1;
@@ -22425,6 +22686,7 @@ typedef struct JSFunctionDef {
 
     char *source;  /* raw source, utf-8 encoded */
     int source_len;
+    int source_pos;  /* offset of 'source' in the text of the script */
 
     JSModuleDef *module; /* != NULL when parsing a module */
 } JSFunctionDef;
@@ -26008,6 +26270,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     /* store the class source code in the constructor. */
     js_free(ctx, ctor_fd->source);
     ctor_fd->source_len = s->buf_ptr - class_start_ptr;
+    ctor_fd->source_pos = class_start_ptr - s->buf_start;
     ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
     if (!ctor_fd->source)
         goto fail;
@@ -36816,6 +37079,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->pc2line_len = fd->pc2line.size;
     b->source = fd->source;
     b->source_len = fd->source_len;
+    b->source_pos = fd->source_pos;
 
     if (fd->scopes != fd->def_scope_array)
         js_free(ctx, fd->scopes);
@@ -37513,6 +37777,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
             fd->source_len = s->last_ptr - ptr;
+            fd->source_pos = ptr - s->buf_start;
             fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
             if (!fd->source)
                 goto fail;
@@ -37540,6 +37805,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 
     /* save the function source code */
     fd->source_len = s->buf_ptr - ptr;
+    fd->source_pos = ptr - s->buf_start;
     fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
     if (!fd->source)
         goto fail;
@@ -38187,6 +38453,7 @@ typedef struct BCWriterState {
     bool allow_sab;
     bool allow_reference;
     bool allow_source;
+    bool source_pos; /* write where the source is, not the source */
     bool allow_debug;
     uint32_t first_atom;
     uint32_t *atom_to_idx;
@@ -38526,6 +38793,9 @@ static int JS_WriteBigInt(BCWriterState *s, JSValueConst obj)
 
 static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj);
 
+static int JS_SwapRegExpConstants(JSContext *ctx, JSFunctionBytecode *b,
+                                  bool is_byte_swapped);
+
 static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
@@ -38595,10 +38865,18 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 
     /* write constant pool before code so code can be disassembled */
     /* on the fly at read time */
+    /* AMIGA PORT FIX: JS_ReadFunctionTag() expects the constants of RegExp
+     * literals in little-endian order, as qjsc on a PC writes them. */
+    if (is_be() && JS_SwapRegExpConstants(s->ctx, b, false))
+        goto fail;
     for(i = 0; i < b->cpool_count; i++) {
         if (JS_WriteObjectRec(s, b->cpool[i]))
-            goto fail;
+            break;
     }
+    if (is_be() && JS_SwapRegExpConstants(s->ctx, b, true))
+        goto fail;
+    if (i < b->cpool_count)
+        goto fail;
 
     if (JS_WriteFunctionBytecode(s, b))
         goto fail;
@@ -38609,7 +38887,11 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
         bc_put_leb128(s, b->col_num);
         bc_put_leb128(s, b->pc2line_len);
         dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
-        if (s->allow_source && b->source) {
+        if (s->source_pos) {
+            bc_put_leb128(s, b->source ? b->source_len : 0);
+            if (b->source && b->source_len)
+                bc_put_leb128(s, b->source_pos);
+        } else if (s->allow_source && b->source) {
             bc_put_leb128(s, b->source_len);
             dbuf_put(&s->dbuf, b->source, b->source_len);
         } else {
@@ -39036,6 +39318,31 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
     return -1;
 }
 
+/* Tells one build of the engine from another.  Bytecode that is kept in a
+   file outlives the engine that wrote it, and BC_VERSION does not change for
+   each new atom or opcode. */
+static uint32_t bc_build_id(void)
+{
+    static const char build[] = __DATE__ " " __TIME__;
+    const JSOpCode *oi;
+    uint32_t h;
+    size_t i;
+
+    h = 2166136261u;
+    for(i = 0; i < sizeof(js_atom_init); i++)
+        h = (h ^ (uint8_t)js_atom_init[i]) * 16777619u;
+    for(i = 0; i < countof(opcode_info); i++) {
+        oi = &opcode_info[i];
+        h = (h ^ oi->size) * 16777619u;
+        h = (h ^ oi->n_pop) * 16777619u;
+        h = (h ^ oi->n_push) * 16777619u;
+        h = (h ^ oi->fmt) * 16777619u;
+    }
+    for(i = 0; i < sizeof(build); i++)
+        h = (h ^ (uint8_t)build[i]) * 16777619u;
+    return h;
+}
+
 uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                          int flags, JSSABTab *psab_tab)
 {
@@ -39049,6 +39356,7 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     s->allow_sab = ((flags & JS_WRITE_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_WRITE_OBJ_REFERENCE) != 0);
     s->allow_source = ((flags & JS_WRITE_OBJ_STRIP_SOURCE) == 0);
+    s->source_pos = ((flags & JS_WRITE_OBJ_SOURCE_POS) != 0);
     s->allow_debug = ((flags & JS_WRITE_OBJ_STRIP_DEBUG) == 0);
     /* XXX: could use a different version when bytecode is included */
     if (s->allow_bytecode)
@@ -39075,6 +39383,8 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     /* don't include version and checksum fields in checksum */
     d = &s->dbuf;
     h = bc_csum(&d->buf[5], d->size - 5);
+    if (s->source_pos)
+        h ^= bc_build_id();
     put_u32_le(&d->buf[1], h);
     return d->buf;
  fail:
@@ -39106,6 +39416,9 @@ typedef struct BCReaderState {
     bool allow_sab;
     bool allow_bytecode;
     bool allow_reference;
+    bool source_pos; /* functions say where in 'source' their text is */
+    const char *source;
+    size_t source_len;
     /* object references */
     JSObject **objects;
     int objects_count;
@@ -39504,9 +39817,9 @@ static int BC_add_object_ref(BCReaderState *s, JSValue obj)
  * This walks the function's bytecode after it has been read, finds each
  * OP_regexp, and swaps the constant pushed just before it. Each
  * constant is swapped once, in case two literals share one. */
-static int JS_SwapRegExpConstants(BCReaderState *s, JSFunctionBytecode *b)
+static int JS_SwapRegExpConstants(JSContext *ctx, JSFunctionBytecode *b,
+                                  bool is_byte_swapped)
 {
-    JSContext *ctx = s->ctx;
     uint8_t *bc_buf = b->byte_code_buf;
     uint8_t *done;
     int pos, len, op;
@@ -39536,7 +39849,7 @@ static int JS_SwapRegExpConstants(BCReaderState *s, JSFunctionBytecode *b)
                 JSString *p = JS_VALUE_GET_STRING(val);
                 if (!p->is_wide_char) {
                     if (lre_byte_swap(str8(p), p->len,
-                                      /*is_byte_swapped*/true)) {
+                                      is_byte_swapped)) {
                         JS_ThrowInternalError(ctx, "bad regexp bytecode");
                         ret = -1;
                         break;
@@ -39737,7 +40050,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
         if (JS_ReadFunctionBytecode(s, b, byte_code_offset, b->byte_code_len))
             goto fail;
         /* AMIGA PORT FIX (0.221): see JS_SwapRegExpConstants. */
-        if (is_be() && JS_SwapRegExpConstants(s, b))
+        if (is_be() && JS_SwapRegExpConstants(ctx, b, true))
             goto fail;
         bc_read_trace(s, "}\n");
     }
@@ -39773,13 +40086,26 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
         goto fail;
     if (b->source_len) {
         bc_read_trace(s, "source: %d bytes\n", b->source_len);
-        if (s->ptr_last)
+        if (s->source_pos) {
+            if (bc_get_leb128_int(s, &b->source_pos))
+                goto fail;
+            if (b->source_len < 0 || b->source_pos < 0 ||
+                (size_t)b->source_len > s->source_len ||
+                (size_t)b->source_pos > s->source_len - b->source_len) {
+                b->source_len = 0;
+                JS_ThrowSyntaxError(ctx, "not the source of this bytecode");
+                goto fail;
+            }
+        } else if (s->ptr_last) {
             s->ptr_last += b->source_len;  /* omit source code hex dump */
+        }
         /* b->source is a UTF-8 encoded null terminated C string */
         b->source = js_mallocz(ctx, b->source_len + 1);
         if (!b->source)
             goto fail;
-        if (bc_get_buf(s, b->source, b->source_len))
+        if (s->source_pos)
+            memcpy(b->source, s->source + b->source_pos, b->source_len);
+        else if (bc_get_buf(s, b->source, b->source_len))
             goto fail;
     }
     bc_read_trace(s, "}\n");
@@ -40373,7 +40699,9 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
         return -1;
     /* allow UINT32_MAX as an escape hatch, otherwise updating */
     /* the test corpus in tests/test_bjson.js gets too tedious */
-    if (h != UINT32_MAX && h != bc_csum(s->ptr, s->buf_end - s->ptr)) {
+    if (s->source_pos)
+        h ^= bc_build_id();
+    if ((h != UINT32_MAX || s->source_pos) && h != bc_csum(s->ptr, s->buf_end - s->ptr)) {
         JS_ThrowSyntaxError(s->ctx, "checksum error");
         return -1;
     }
@@ -40439,11 +40767,23 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
 {
     BCReaderState ss, *s = &ss;
     JSValue obj;
+    const JSObjectSource *os;
+
+    memset(s, 0, sizeof(*s));
+    if (flags & JS_READ_OBJ_SOURCE_POS) {
+        os = (const JSObjectSource *)buf;
+        if (buf_len != sizeof(*os))
+            return JS_ThrowTypeError(ctx, "JSObjectSource expected");
+        s->source_pos = true;
+        s->source = os->source;
+        s->source_len = os->source_len;
+        buf = os->buf;
+        buf_len = os->buf_len;
+    }
 
     ctx->binary_object_count += 1;
     ctx->binary_object_size += buf_len;
 
-    memset(s, 0, sizeof(*s));
     s->ctx = ctx;
     s->buf_start = buf;
     s->buf_end = buf + buf_len;
@@ -58573,23 +58913,23 @@ static JSValue js_typed_array_at(JSContext *ctx, JSValueConst this_val,
     case JS_CLASS_UINT8_ARRAY:
         return js_int32(p->u.array.u.uint8_ptr[idx]);
     case JS_CLASS_INT16_ARRAY:
-        return js_int32(p->u.array.u.int16_ptr[idx]);
+        return js_int32((int16_t)ta_u16(p->u.array.u.uint16_ptr[idx]));
     case JS_CLASS_UINT16_ARRAY:
-        return js_int32(p->u.array.u.uint16_ptr[idx]);
+        return js_int32(ta_u16(p->u.array.u.uint16_ptr[idx]));
     case JS_CLASS_INT32_ARRAY:
-        return js_int32(p->u.array.u.int32_ptr[idx]);
+        return js_int32((int32_t)ta_u32(p->u.array.u.uint32_ptr[idx]));
     case JS_CLASS_UINT32_ARRAY:
-        return js_uint32(p->u.array.u.uint32_ptr[idx]);
+        return js_uint32(ta_u32(p->u.array.u.uint32_ptr[idx]));
     case JS_CLASS_FLOAT16_ARRAY:
-        return js_float64(fromfp16(p->u.array.u.fp16_ptr[idx]));
+        return js_float64(fromfp16(ta_u16(p->u.array.u.fp16_ptr[idx])));
     case JS_CLASS_FLOAT32_ARRAY:
-        return js_float64(p->u.array.u.float_ptr[idx]);
+        return js_float64(ta_get_f32(&p->u.array.u.float_ptr[idx]));
     case JS_CLASS_FLOAT64_ARRAY:
-        return js_float64(p->u.array.u.double_ptr[idx]);
+        return js_float64(ta_get_f64(&p->u.array.u.double_ptr[idx]));
     case JS_CLASS_BIG_INT64_ARRAY:
-        return JS_NewBigInt64(ctx, p->u.array.u.int64_ptr[idx]);
+        return JS_NewBigInt64(ctx, (int64_t)ta_u64(p->u.array.u.uint64_ptr[idx]));
     case JS_CLASS_BIG_UINT64_ARRAY:
-        return JS_NewBigUint64(ctx, p->u.array.u.uint64_ptr[idx]);
+        return JS_NewBigUint64(ctx, ta_u64(p->u.array.u.uint64_ptr[idx]));
     }
 
     abort(); /* unreachable */
@@ -58942,16 +59282,19 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
         }
         break;
     case 1:
+        v64 = ta_u16(v64);
         for(; k < final; k++) {
             p->u.array.u.uint16_ptr[k] = v64;
         }
         break;
     case 2:
+        v64 = ta_u32(v64);
         for(; k < final; k++) {
             p->u.array.u.uint32_ptr[k] = v64;
         }
         break;
     case 3:
+        v64 = ta_u64(v64);
         for(; k < final; k++) {
             p->u.array.u.uint64_ptr[k] = v64;
         }
@@ -59181,7 +59524,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             uint16_t v;
         scan16:
             pv = p->u.array.u.uint16_ptr;
-            v = v64;
+            v = ta_u16(v64);
             for (; k != stop; k += inc) {
                 if (pv[k] == v) {
                     res = k;
@@ -59200,7 +59543,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             uint32_t v;
         scan32:
             pv = p->u.array.u.uint32_ptr;
-            v = v64;
+            v = ta_u32(v64);
             for (; k != stop; k += inc) {
                 if (pv[k] == v) {
                     res = k;
@@ -59218,7 +59561,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             if (special != special_includes)
                 goto done;
             for (; k != stop; k += inc) {
-                if (isfp16nan(pv[k])) {
+                if (isfp16nan(ta_u16(pv[k]))) {
                     res = k;
                     break;
                 }
@@ -59227,7 +59570,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             /* special case: includes also finds negative zero */
             const uint16_t *pv = p->u.array.u.fp16_ptr;
             for (; k != stop; k += inc) {
-                if (isfp16zero(pv[k])) {
+                if (isfp16zero(ta_u16(pv[k]))) {
                     res = k;
                     break;
                 }
@@ -59235,7 +59578,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         } else if (hf = tofp16(d), D_EQ(d, fromfp16(hf))) {
             const uint16_t *pv = p->u.array.u.fp16_ptr;
             for (; k != stop; k += inc) {
-                if (pv[k] == hf) {
+                if (ta_u16(pv[k]) == hf) {
                     res = k;
                     break;
                 }
@@ -59251,7 +59594,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             if (special != special_includes)
                 goto done;
             for (; k != stop; k += inc) {
-                if (isnan(pv[k])) {
+                if (isnan(ta_get_f32(&pv[k]))) {
                     res = k;
                     break;
                 }
@@ -59259,7 +59602,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         } else if (D_EQ((double)(f = (float)d), d)) {
             const float *pv = p->u.array.u.float_ptr;
             for (; k != stop; k += inc) {
-                if (D_EQ(pv[k], f)) {
+                if (D_EQ(ta_get_f32(&pv[k]), f)) {
                     res = k;
                     break;
                 }
@@ -59275,7 +59618,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             if (special != special_includes)
                 goto done;
             for (; k != stop; k += inc) {
-                if (isnan(pv[k])) {
+                if (isnan(ta_get_f64(&pv[k]))) {
                     res = k;
                     break;
                 }
@@ -59283,7 +59626,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         } else {
             const double *pv = p->u.array.u.double_ptr;
             for (; k != stop; k += inc) {
-                if (D_EQ(pv[k], d)) {
+                if (D_EQ(ta_get_f64(&pv[k]), d)) {
                     res = k;
                     break;
                 }
@@ -59301,7 +59644,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
             uint64_t v;
         scan64:
             pv = p->u.array.u.uint64_ptr;
-            v = v64;
+            v = ta_u64(v64);
             for (; k != stop; k += inc) {
                 if (pv[k] == v) {
                     res = k;
@@ -59626,48 +59969,48 @@ static int js_TA_cmp_uint8(const void *a, const void *b, void *opaque) {
 }
 
 static int js_TA_cmp_int16(const void *a, const void *b, void *opaque) {
-    return *(const int16_t *)a - *(const int16_t *)b;
+    return (int16_t)ta_u16(*(const uint16_t *)a) - (int16_t)ta_u16(*(const uint16_t *)b);
 }
 
 static int js_TA_cmp_uint16(const void *a, const void *b, void *opaque) {
-    return *(const uint16_t *)a - *(const uint16_t *)b;
+    return (uint16_t)ta_u16(*(const uint16_t *)a) - (uint16_t)ta_u16(*(const uint16_t *)b);
 }
 
 static int js_TA_cmp_int32(const void *a, const void *b, void *opaque) {
-    int32_t x = *(const int32_t *)a;
-    int32_t y = *(const int32_t *)b;
+    int32_t x = (int32_t)ta_u32(*(const uint32_t *)a);
+    int32_t y = (int32_t)ta_u32(*(const uint32_t *)b);
     return (y < x) - (y > x);
 }
 
 static int js_TA_cmp_uint32(const void *a, const void *b, void *opaque) {
-    uint32_t x = *(const uint32_t *)a;
-    uint32_t y = *(const uint32_t *)b;
+    uint32_t x = (uint32_t)ta_u32(*(const uint32_t *)a);
+    uint32_t y = (uint32_t)ta_u32(*(const uint32_t *)b);
     return (y < x) - (y > x);
 }
 
 static int js_TA_cmp_int64(const void *a, const void *b, void *opaque) {
-    int64_t x = *(const int64_t *)a;
-    int64_t y = *(const int64_t *)b;
+    int64_t x = (int64_t)ta_u64(*(const uint64_t *)a);
+    int64_t y = (int64_t)ta_u64(*(const uint64_t *)b);
     return (y < x) - (y > x);
 }
 
 static int js_TA_cmp_uint64(const void *a, const void *b, void *opaque) {
-    uint64_t x = *(const uint64_t *)a;
-    uint64_t y = *(const uint64_t *)b;
+    uint64_t x = (uint64_t)ta_u64(*(const uint64_t *)a);
+    uint64_t y = (uint64_t)ta_u64(*(const uint64_t *)b);
     return (y < x) - (y > x);
 }
 
 static int js_TA_cmp_float16(const void *a, const void *b, void *opaque) {
-    return js_cmp_doubles(fromfp16(*(const uint16_t *)a),
-                          fromfp16(*(const uint16_t *)b));
+    return js_cmp_doubles(fromfp16(ta_u16(*(const uint16_t *)a)),
+                          fromfp16(ta_u16(*(const uint16_t *)b)));
 }
 
 static int js_TA_cmp_float32(const void *a, const void *b, void *opaque) {
-    return js_cmp_doubles(*(const float *)a, *(const float *)b);
+    return js_cmp_doubles(ta_get_f32(a), ta_get_f32(b));
 }
 
 static int js_TA_cmp_float64(const void *a, const void *b, void *opaque) {
-    return js_cmp_doubles(*(const double *)a, *(const double *)b);
+    return js_cmp_doubles(ta_get_f64(a), ta_get_f64(b));
 }
 
 static JSValue js_TA_get_int8(JSContext *ctx, const void *a) {
@@ -59679,39 +60022,39 @@ static JSValue js_TA_get_uint8(JSContext *ctx, const void *a) {
 }
 
 static JSValue js_TA_get_int16(JSContext *ctx, const void *a) {
-    return js_int32(*(const int16_t *)a);
+    return js_int32((int16_t)ta_u16(*(const uint16_t *)a));
 }
 
 static JSValue js_TA_get_uint16(JSContext *ctx, const void *a) {
-    return js_int32(*(const uint16_t *)a);
+    return js_int32((uint16_t)ta_u16(*(const uint16_t *)a));
 }
 
 static JSValue js_TA_get_int32(JSContext *ctx, const void *a) {
-    return js_int32(*(const int32_t *)a);
+    return js_int32((int32_t)ta_u32(*(const uint32_t *)a));
 }
 
 static JSValue js_TA_get_uint32(JSContext *ctx, const void *a) {
-    return js_uint32(*(const uint32_t *)a);
+    return js_uint32(ta_u32(*(const uint32_t *)a));
 }
 
 static JSValue js_TA_get_int64(JSContext *ctx, const void *a) {
-    return JS_NewBigInt64(ctx, *(int64_t *)a);
+    return JS_NewBigInt64(ctx, (int64_t)ta_u64(*(const uint64_t *)a));
 }
 
 static JSValue js_TA_get_uint64(JSContext *ctx, const void *a) {
-    return JS_NewBigUint64(ctx, *(uint64_t *)a);
+    return JS_NewBigUint64(ctx, ta_u64(*(const uint64_t *)a));
 }
 
 static JSValue js_TA_get_float16(JSContext *ctx, const void *a) {
-    return js_float64(fromfp16(*(const uint16_t *)a));
+    return js_float64(fromfp16(ta_u16(*(const uint16_t *)a)));
 }
 
 static JSValue js_TA_get_float32(JSContext *ctx, const void *a) {
-    return js_float64(*(const float *)a);
+    return js_float64(ta_get_f32(a));
 }
 
 static JSValue js_TA_get_float64(JSContext *ctx, const void *a) {
-    return js_float64(*(const double *)a);
+    return js_float64(ta_get_f64(a));
 }
 
 struct TA_sort_context {
@@ -60812,6 +61155,23 @@ static JSObject *js_atomics_get_buf(JSContext *ctx,
     return p;
 }
 
+static uint64_t ta_get_int(const void *ptr, int size_log2)
+{
+    return size_log2 == 1 ? ta_u16(*(const uint16_t *)ptr) :
+           size_log2 == 2 ? ta_u32(*(const uint32_t *)ptr) :
+           ta_u64(*(const uint64_t *)ptr);
+}
+
+static void ta_set_int(void *ptr, int size_log2, uint64_t v)
+{
+    if (size_log2 == 1)
+        *(uint16_t *)ptr = ta_u16(v);
+    else if (size_log2 == 2)
+        *(uint32_t *)ptr = ta_u32(v);
+    else
+        *(uint64_t *)ptr = ta_u64(v);
+}
+
 static JSValue js_atomics_op(JSContext *ctx,
                              JSValueConst this_obj,
                              int argc, JSValueConst *argv, int op)
@@ -60858,6 +61218,27 @@ static JSValue js_atomics_op(JSContext *ctx,
         return JS_ThrowRangeError(ctx, "out-of-bound access");
 
     ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
+
+    if (JS_TA_SWAP && size_log2 != 0) {
+        /* No threads share memory where this is needed. */
+        a = ta_get_int(ptr, size_log2);
+        switch(op) {
+        case ATOMICS_OP_ADD: rep_val = a + v; break;
+        case ATOMICS_OP_AND: rep_val = a & v; break;
+        case ATOMICS_OP_OR: rep_val = a | v; break;
+        case ATOMICS_OP_SUB: rep_val = a - v; break;
+        case ATOMICS_OP_XOR: rep_val = a ^ v; break;
+        case ATOMICS_OP_EXCHANGE: rep_val = v; break;
+        case ATOMICS_OP_COMPARE_EXCHANGE:
+            if (a != (size_log2 == 1 ? (uint16_t)v : v))
+                rep_val = a;
+            break;
+        default: rep_val = a; break;
+        }
+        if (op != ATOMICS_OP_LOAD)
+            ta_set_int(ptr, size_log2, rep_val);
+        goto got;
+    }
 
    switch(op | (size_log2 << 3)) {
 
@@ -60926,6 +61307,7 @@ static JSValue js_atomics_op(JSContext *ctx,
         abort();
     }
 
+got:
     switch(p->ob1.hflags.class_id) {
     case JS_CLASS_INT8_ARRAY:
         a = (int8_t)a;
@@ -60986,7 +61368,7 @@ static JSValue js_atomics_store(JSContext *ctx,
             return JS_ThrowRangeError(ctx, "out-of-bound access");
         }
         ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
-        atomic_store((_Atomic uint64_t *)ptr, v64);
+        atomic_store((_Atomic uint64_t *)ptr, ta_u64(v64));
     } else {
         uint32_t v;
         /* XXX: spec, would be simpler to return the written value */
@@ -61007,10 +61389,10 @@ static JSValue js_atomics_store(JSContext *ctx,
             atomic_store((_Atomic uint8_t *)ptr, v);
             break;
         case 1:
-            atomic_store((_Atomic uint16_t *)ptr, v);
+            atomic_store((_Atomic uint16_t *)ptr, ta_u16(v));
             break;
         case 2:
-            atomic_store((_Atomic uint32_t *)ptr, v);
+            atomic_store((_Atomic uint32_t *)ptr, ta_u32(v));
             break;
         default:
             abort();
@@ -61115,9 +61497,9 @@ static JSValue js_atomics_wait(JSContext *ctx,
        'ptr' value */
     js_mutex_lock(&js_atomics_mutex);
     if (size_log2 == 3) {
-        res = *(int64_t *)ptr != v;
+        res = (int64_t)ta_u64(*(uint64_t *)ptr) != v;
     } else {
-        res = *(int32_t *)ptr != v;
+        res = (int32_t)ta_u32(*(uint32_t *)ptr) != v;
     }
     if (res) {
         js_mutex_unlock(&js_atomics_mutex);

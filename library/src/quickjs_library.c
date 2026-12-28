@@ -39,7 +39,19 @@
  *
  * The C runtime's malloc/free/realloc are NOT available in a shared
  * library context because c.o startup never ran to initialize the
- * heap. Instead, we use exec.library's AllocMem/FreeMem.
+ * heap, so this uses exec.library.
+ *
+ * Not AllocMem()/FreeMem() for each block: exec searches one list of all
+ * free memory in the machine, with task switching off, and a script takes
+ * and gives back hundreds of thousands of small blocks.  The page of
+ * www.google.com came to 1.7 billion steps along that list, which looks
+ * like a lock-up.  So each runtime has a memory pool of its own.  Blocks
+ * of up to HEAP_SMALL bytes are cut from larger pieces of the pool and
+ * kept in a list for each size when they are freed; taking and freeing
+ * one does not call exec at all.  The pool goes with the runtime.
+ *
+ * Only the task that is using a runtime touches its heap, as with the
+ * runtime itself.
  *
  * To support realloc and malloc_usable_size, we prepend each
  * allocation with a small header storing the block size.
@@ -50,53 +62,153 @@
 /* Header stored before each allocation */
 typedef struct {
     ULONG size;    /* total allocation size including header */
-    ULONG magic;   /* 0x514A5321 = "QJS!" — sanity check    */
+    ULONG magic;   /* 0x514A5321 = "QJS!" - sanity check    */
 } AllocHeader;
 
 #define ALLOC_MAGIC 0x514A5321UL
 #define HEADER_SIZE ((sizeof(AllocHeader) + 7) & ~7)  /* 8-byte aligned */
 
-static void *amiga_js_calloc(void *opaque, size_t count, size_t size)
+#define HEAP_PUDDLE  65536UL   /* what the pool takes from the system */
+#define HEAP_THRESH  32768UL   /* larger blocks are taken on their own */
+#define HEAP_PIECE   16384UL   /* what small blocks are cut from */
+#define HEAP_SMALL    4096UL   /* the largest block that has a list */
+#define HEAP_LISTS      56     /* 32 of 8 bytes, 12 of 64, 12 of 256 */
+
+typedef struct JSHeap {
+    struct JSHeap *next;            /* all heaps, under Forbid() */
+    JSRuntime     *rt;
+    APTR           pool;
+    UBYTE         *piece;           /* not cut yet */
+    ULONG          left;
+    void          *lists[HEAP_LISTS];
+} JSHeap;
+
+static JSHeap *heap_all;
+
+/* The list for blocks of *total bytes, which is rounded up to the size
+ * that list holds. */
+static int heap_list(ULONG *total)
 {
-    ULONG total;
-    AllocHeader *hdr;
-    size_t alloc_size = count * size;
-    (void)opaque;
+    ULONG n = *total;
 
-    total = (ULONG)(alloc_size + HEADER_SIZE);
-    hdr = (AllocHeader *)AllocMem(total, MEMF_PUBLIC | MEMF_CLEAR);
-    if (!hdr) return NULL;
+    if (n <= 256) {
+        n = (n + 7) & ~7UL;
+        *total = n;
+        return (int)(n >> 3) - 1;
+    }
+    if (n <= 1024) {
+        n = (n + 63) & ~63UL;
+        *total = n;
+        return (int)((n - 256) >> 6) + 31;
+    }
+    n = (n + 255) & ~255UL;
+    *total = n;
+    return (int)((n - 1024) >> 8) + 43;
+}
 
-    hdr->size = total;
-    hdr->magic = ALLOC_MAGIC;
-    return (char *)hdr + HEADER_SIZE;
+static void *heap_small(JSHeap *heap, ULONG *total)
+{
+    void *block;
+    ULONG rest;
+    int list;
+
+    list = heap_list(total);
+    block = heap->lists[list];
+    if (block != NULL) {
+        heap->lists[list] = *(void **)block;
+        return block;
+    }
+    if (heap->left < *total) {
+        /* The rest of the piece goes to the list of its own size, or of
+         * the largest that fits in it. */
+        while (heap->left >= 16) {
+            rest = heap->left;
+            if (rest > 1024) {
+                rest &= ~255UL;
+            } else if (rest > 256) {
+                rest &= ~63UL;
+            }
+            list = heap_list(&rest);
+            *(void **)heap->piece = heap->lists[list];
+            heap->lists[list] = heap->piece;
+            heap->piece += rest;
+            heap->left -= rest;
+        }
+        heap->left = 0;
+        heap->piece = (UBYTE *)AllocPooled(heap->pool, HEAP_PIECE);
+        if (heap->piece == NULL) {
+            return NULL;
+        }
+        heap->left = HEAP_PIECE;
+    }
+    block = heap->piece;
+    heap->piece += *total;
+    heap->left -= *total;
+    return block;
 }
 
 static void *amiga_js_malloc(void *opaque, size_t size)
 {
-    ULONG total;
+    JSHeap *heap = (JSHeap *)opaque;
     AllocHeader *hdr;
-    (void)opaque;
+    ULONG total;
 
-    total = (ULONG)(size + HEADER_SIZE);
-    hdr = (AllocHeader *)AllocMem(total, MEMF_PUBLIC);
-    if (!hdr) return NULL;
-
+    if (size > 0x7fffff00UL) {
+        return NULL;
+    }
+    total = (ULONG)size + HEADER_SIZE;
+    if (total < 16) {
+        total = 16;
+    }
+    if (total <= HEAP_SMALL) {
+        hdr = (AllocHeader *)heap_small(heap, &total);
+    } else {
+        total = (total + 7) & ~7UL;
+        hdr = (AllocHeader *)AllocPooled(heap->pool, total);
+    }
+    if (hdr == NULL) {
+        return NULL;
+    }
     hdr->size = total;
     hdr->magic = ALLOC_MAGIC;
     return (char *)hdr + HEADER_SIZE;
 }
 
+static void *amiga_js_calloc(void *opaque, size_t count, size_t size)
+{
+    size_t bytes;
+    void *ptr;
+
+    bytes = count * size;
+    if (size != 0 && bytes / size != count) {
+        return NULL;
+    }
+    ptr = amiga_js_malloc(opaque, bytes);
+    if (ptr != NULL) {
+        memset(ptr, 0, bytes);
+    }
+    return ptr;
+}
+
 static void amiga_js_free(void *opaque, void *ptr)
 {
+    JSHeap *heap = (JSHeap *)opaque;
     AllocHeader *hdr;
-    (void)opaque;
+    ULONG total;
+    int list;
 
     if (!ptr) return;
     hdr = (AllocHeader *)((char *)ptr - HEADER_SIZE);
     if (hdr->magic != ALLOC_MAGIC) return;  /* corrupt or double-free */
     hdr->magic = 0;  /* prevent double-free */
-    FreeMem(hdr, hdr->size);
+    total = hdr->size;
+    if (total <= HEAP_SMALL) {
+        list = heap_list(&total);
+        *(void **)hdr = heap->lists[list];
+        heap->lists[list] = hdr;
+        return;
+    }
+    FreePooled(heap->pool, hdr, total);
 }
 
 static void *amiga_js_realloc(void *opaque, void *ptr, size_t new_size)
@@ -104,7 +216,6 @@ static void *amiga_js_realloc(void *opaque, void *ptr, size_t new_size)
     AllocHeader *old_hdr;
     void *new_ptr;
     ULONG old_data_size;
-    ULONG copy_size;
 
     if (!ptr) return amiga_js_malloc(opaque, new_size);
     if (new_size == 0) {
@@ -127,9 +238,8 @@ static void *amiga_js_realloc(void *opaque, void *ptr, size_t new_size)
     new_ptr = amiga_js_malloc(opaque, new_size);
     if (!new_ptr) return NULL;
 
-    copy_size = old_data_size < (ULONG)new_size
-                ? old_data_size : (ULONG)new_size;
-    memcpy(new_ptr, ptr, copy_size);
+    memcpy(new_ptr, ptr,
+           old_data_size < new_size ? (size_t)old_data_size : new_size);
     amiga_js_free(opaque, ptr);
     return new_ptr;
 }
@@ -157,13 +267,52 @@ static const JSMallocFunctions amiga_malloc_funcs = {
 
 JSRuntime * __ASM__ __SAVE_DS__ QJS_NewRuntime(void)
 {
-    return JS_NewRuntime2(&amiga_malloc_funcs, NULL);
+    JSHeap *heap;
+
+    heap = (JSHeap *)AllocMem(sizeof(JSHeap), MEMF_PUBLIC | MEMF_CLEAR);
+    if (heap == NULL) {
+        return NULL;
+    }
+    heap->pool = CreatePool(MEMF_PUBLIC, HEAP_PUDDLE, HEAP_THRESH);
+    if (heap->pool != NULL) {
+        heap->rt = JS_NewRuntime2(&amiga_malloc_funcs, heap);
+        if (heap->rt != NULL) {
+            Forbid();
+            heap->next = heap_all;
+            heap_all = heap;
+            Permit();
+            return heap->rt;
+        }
+        DeletePool(heap->pool);
+    }
+    FreeMem(heap, sizeof(JSHeap));
+    return NULL;
 }
 
 void __ASM__ __SAVE_DS__ QJS_FreeRuntime(
     __REG__(a0, JSRuntime *rt))
 {
+    JSHeap *heap;
+    JSHeap **link;
+
+    if (rt == NULL) {
+        return;
+    }
+    Forbid();
+    link = &heap_all;
+    while (*link != NULL && (*link)->rt != rt) {
+        link = &(*link)->next;
+    }
+    heap = *link;
+    if (heap != NULL) {
+        *link = heap->next;
+    }
+    Permit();
     JS_FreeRuntime(rt);
+    if (heap != NULL) {
+        DeletePool(heap->pool);
+        FreeMem(heap, sizeof(JSHeap));
+    }
 }
 
 void __ASM__ __SAVE_DS__ QJS_SetMemoryLimit(
