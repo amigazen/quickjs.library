@@ -27,6 +27,7 @@
 #ifndef QUICKJS_H
 #define QUICKJS_H
 
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -1264,7 +1265,17 @@ typedef struct JSObjectSource {
     size_t buf_len;
     const char *source;     /* the script it was compiled from */
     size_t source_len;
+    /* With the fields below ('buf_len' may leave them out: see
+       JS_OBJECT_SOURCE_SAME) 'source' need not be quite the script that was
+       compiled.  'old_source' is that one, or NULL, and the two may differ in
+       the text of a few string literals; JS_ReadObject() fails if they differ
+       in more.  Column numbers right after such a literal, on its line, stay
+       those of the old script. */
+    const char *old_source;
+    size_t old_source_len;
+    const char *filename;   /* of 'source'; NULL: the same as before */
 } JSObjectSource;
+#define JS_OBJECT_SOURCE_SAME offsetof(JSObjectSource, old_source)
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
 JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                  int flags, JSSABTab *psab_tab);

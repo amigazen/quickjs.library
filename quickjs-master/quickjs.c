@@ -862,6 +862,14 @@ typedef enum JSFunctionKindEnum {
     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
 } JSFunctionKindEnum;
 
+/* The text of a script, shared by all its functions: the text of a function is
+   also in that of each function around it, so copies would add up to several
+   times the script. */
+typedef struct JSScriptText {
+    int ref_count;
+    char buf[FLEX_ARRAY];
+} JSScriptText;
+
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
     uint8_t is_strict_mode : 1;
@@ -898,7 +906,8 @@ typedef struct JSFunctionBytecode {
     int source_pos; /* offset of 'source' in the text of the script */
     int pc2line_len;
     uint8_t *pc2line_buf;
-    char *source;
+    char *source; /* in 'text' unless that is NULL; not terminated by '\0' */
+    JSScriptText *text;
 } JSFunctionBytecode;
 
 typedef struct JSBoundFunction {
@@ -7636,7 +7645,8 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
         hp->js_func_code_size += b->byte_code_len;
     }
     memory_used_count++;
-    js_func_size += b->source_len + 1;
+    if (!b->text)
+        js_func_size += b->source_len + 1;
     if (b->pc2line_len) {
         memory_used_count++;
         hp->js_func_pc2line_count += 1;
@@ -22687,6 +22697,7 @@ typedef struct JSFunctionDef {
     char *source;  /* raw source, utf-8 encoded */
     int source_len;
     int source_pos;  /* offset of 'source' in the text of the script */
+    JSScriptText *text; /* where 'source' is */
 
     JSModuleDef *module; /* != NULL when parsing a module */
 } JSFunctionDef;
@@ -22736,6 +22747,8 @@ typedef struct JSParseState {
     JSFunctionDef *cur_func;
     bool is_module; /* parsing a module */
     bool allow_html_comments;
+    JSScriptText *text; /* copy of buf_start..buf_end, made for the first
+                           function */
 } JSParseState;
 
 typedef struct JSOpCode {
@@ -22769,6 +22782,26 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
 #define short_opcode_info(op)           \
     opcode_info[(op) >= OP_TEMP_START ? \
                 (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
+
+static JSScriptText *js_new_script_text(JSContext *ctx, const char *buf,
+                                        size_t len)
+{
+    JSScriptText *text;
+
+    text = js_malloc(ctx, sizeof(*text) + len + 1);
+    if (!text)
+        return NULL;
+    text->ref_count = 1;
+    memcpy(text->buf, buf, len);
+    text->buf[len] = '\0';
+    return text;
+}
+
+static void js_free_script_text(JSRuntime *rt, JSScriptText *text)
+{
+    if (text && --text->ref_count == 0)
+        js_free_rt(rt, text);
+}
 
 static void json_free_token(JSParseState *s, JSToken *token) {
     /* Only free actual allocated values */
@@ -25801,6 +25834,25 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
                                           int line_num,
                                           int col_num);
 
+/* Keeps start..end as the source code of 'fd', in place of what it had. */
+static int js_parse_save_source(JSParseState *s, JSFunctionDef *fd,
+                                const uint8_t *start, const uint8_t *end)
+{
+    if (!s->text) {
+        s->text = js_new_script_text(s->ctx, (const char *)s->buf_start,
+                                     s->buf_end - s->buf_start);
+        if (!s->text)
+            return -1;
+    }
+    js_free_script_text(s->ctx->rt, fd->text);
+    s->text->ref_count++;
+    fd->text = s->text;
+    fd->source_pos = start - s->buf_start;
+    fd->source_len = end - start;
+    fd->source = s->text->buf + fd->source_pos;
+    return 0;
+}
+
 static __exception int js_parse_class_default_ctor(JSParseState *s,
                                                    bool has_super,
                                                    JSFunctionDef **pfd)
@@ -26268,11 +26320,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
 
     /* store the class source code in the constructor. */
-    js_free(ctx, ctor_fd->source);
-    ctor_fd->source_len = s->buf_ptr - class_start_ptr;
-    ctor_fd->source_pos = class_start_ptr - s->buf_start;
-    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
-    if (!ctor_fd->source)
+    if (js_parse_save_source(s, ctor_fd, class_start_ptr, s->buf_ptr))
         goto fail;
 
     /* consume the '}' */
@@ -33039,7 +33087,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     JS_FreeAtom(ctx, fd->filename);
     dbuf_free(&fd->pc2line);
 
-    js_free(ctx, fd->source);
+    js_free_script_text(ctx->rt, fd->text);
 
     if (fd->parent) {
         /* remove in parent list */
@@ -37080,6 +37128,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->source = fd->source;
     b->source_len = fd->source_len;
     b->source_pos = fd->source_pos;
+    b->text = fd->text;
 
     if (fd->scopes != fd->def_scope_array)
         js_free(ctx, fd->scopes);
@@ -37152,7 +37201,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     JS_FreeAtomRT(rt, b->func_name);
     JS_FreeAtomRT(rt, b->filename);
     js_free_rt(rt, b->pc2line_buf);
-    js_free_rt(rt, b->source);
+    if (b->text)
+        js_free_script_text(rt, b->text);
+    else
+        js_free_rt(rt, b->source);
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && b->header.ref_count != 0) {
@@ -37776,10 +37828,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* save the function source code */
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
-            fd->source_len = s->last_ptr - ptr;
-            fd->source_pos = ptr - s->buf_start;
-            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-            if (!fd->source)
+            if (js_parse_save_source(s, fd, ptr, s->last_ptr))
                 goto fail;
 
             goto done;
@@ -37804,10 +37853,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     }
 
     /* save the function source code */
-    fd->source_len = s->buf_ptr - ptr;
-    fd->source_pos = ptr - s->buf_start;
-    fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-    if (!fd->source)
+    if (js_parse_save_source(s, fd, ptr, s->buf_ptr))
         goto fail;
 
     if (next_token(s)) {
@@ -38178,6 +38224,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fail:
         free_token(s, &s->token);
         js_free_function_def(ctx, fd);
+        js_free_script_text(ctx->rt, s->text);
         goto fail1;
     }
 
@@ -38186,6 +38233,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 
     /* create the function object and all the enclosed functions */
     fun_obj = js_create_function(ctx, fd);
+    js_free_script_text(ctx->rt, s->text);
     if (JS_IsException(fun_obj))
         goto fail1;
     /* Could add a flag to avoid resolution if necessary */
@@ -39406,6 +39454,19 @@ uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj,
     return JS_WriteObject2(ctx, psize, obj, flags, NULL);
 }
 
+/* A string literal that is not the same in the script as in the one that was
+   compiled.  The positions are those of the characters between the quotes. */
+typedef struct BCEdit {
+    size_t old_pos, old_len;
+    size_t new_pos, new_len;
+    const char *old_str, *new_str;
+    uint32_t atom_idx;
+    int uses;  /* how often the bytecode has it; -1: no such string */
+    int count; /* how many edits are the same; 0: counted with another one */
+} BCEdit;
+
+#define BC_EDIT_MAX 32
+
 typedef struct BCReaderState {
     JSContext *ctx;
     const uint8_t *buf_start, *ptr, *buf_end;
@@ -39419,6 +39480,11 @@ typedef struct BCReaderState {
     bool source_pos; /* functions say where in 'source' their text is */
     const char *source;
     size_t source_len;
+    JSScriptText *text; /* the copy of 'source' for the functions */
+    JSAtom filename; /* of 'source'; JS_ATOM_NULL: the one in the bytecode */
+    struct BCEdit *edits; /* how 'source' differs from the compiled script */
+    int edit_count;
+    size_t old_source_len;
     /* object references */
     JSObject **objects;
     int objects_count;
@@ -39587,6 +39653,177 @@ static int bc_get_buf(BCReaderState *s, void *buf, uint32_t buf_len)
     return 0;
 }
 
+/* Finds the string literal around 'pos' in 'buf', no further back than 'from'.
+   Only plain ones: no escapes, one line, ASCII. */
+static bool bc_find_literal(const char *buf, size_t len, size_t from,
+                            size_t pos, size_t *pstart, size_t *pend)
+{
+    size_t start, end;
+    char q;
+
+    for(start = pos; ; start--) {
+        if (start <= from)
+            return false;
+        q = buf[start - 1];
+        if (q == '"' || q == '\'')
+            break;
+        if (q == '\\' || q == '`' || q < 32 || q > 126)
+            return false;
+    }
+    for(end = start; ; end++) {
+        if (end >= len)
+            return false;
+        if (buf[end] == q)
+            break;
+        if (buf[end] == '\\' || buf[end] == '`' || buf[end] == '"' ||
+            buf[end] == '\'' || buf[end] < 32 || buf[end] > 126)
+            return false;
+    }
+    *pstart = start;
+    *pend = end;
+    return true;
+}
+
+/* Compares the script that was compiled with the one at hand.  They may differ
+   in what some string literals say, and in nothing else; that each of them is
+   such a literal shows when the bytecode is read: see bc_check_edits(). */
+static int bc_find_edits(BCReaderState *s, const char *old, size_t old_len)
+{
+    const char *cur = s->source;
+    size_t len = s->source_len;
+    size_t i, j, n, step, i0, j0;
+    BCEdit *e, *f;
+    int k;
+
+    i = j = i0 = j0 = 0;
+    for(;;) {
+        n = old_len - i < len - j ? old_len - i : len - j;
+        step = 1024;
+        while (n >= step && !memcmp(old + i, cur + j, step)) {
+            i += step;
+            j += step;
+            n -= step;
+        }
+        while (n > 0 && old[i] == cur[j]) {
+            i++;
+            j++;
+            n--;
+        }
+        if (i == old_len && j == len)
+            break;
+        if (s->edit_count >= BC_EDIT_MAX)
+            goto fail;
+        if (!s->edits) {
+            s->edits = js_mallocz(s->ctx, BC_EDIT_MAX * sizeof(*s->edits));
+            if (!s->edits)
+                return -1;
+        }
+        e = &s->edits[s->edit_count];
+        if (!bc_find_literal(old, old_len, i0, i, &i, &i0) ||
+            !bc_find_literal(cur, len, j0, j, &j, &j0))
+            goto fail;
+        e->old_pos = i;
+        e->old_len = i0 - i;
+        e->old_str = old + i;
+        e->new_pos = j;
+        e->new_len = j0 - j;
+        e->new_str = cur + j;
+        e->uses = -1;
+        e->count = 1;
+        if (e->old_len == 0 || e->new_len == 0 ||
+            (e->new_len == 10 && !memcmp(e->new_str, "use strict", 10)) ||
+            (e->old_len == 10 && !memcmp(e->old_str, "use strict", 10)))
+            goto fail;
+        for(k = 0; k < s->edit_count; k++) {
+            f = &s->edits[k];
+            if (f->count != 0 && f->old_len == e->old_len &&
+                !memcmp(f->old_str, e->old_str, e->old_len)) {
+                if (f->new_len != e->new_len ||
+                    memcmp(f->new_str, e->new_str, e->new_len))
+                    goto fail;
+                f->count++;
+                e->count = 0;
+                break;
+            }
+        }
+        s->edit_count++;
+        i = ++i0; /* past the quote */
+        j = ++j0;
+    }
+    return 0;
+ fail:
+    JS_ThrowSyntaxError(s->ctx, "not the source of this bytecode");
+    return -1;
+}
+
+/* The atom to take for string 'idx' of the bytecode, or JS_ATOM_NULL when the
+   string is not an edited one. */
+static JSAtom bc_edit_atom(BCReaderState *s, uint32_t idx, const JSString *p)
+{
+    BCEdit *e;
+    JSAtom atom;
+    int k;
+
+    if (p->is_wide_char)
+        return JS_ATOM_NULL;
+    for(k = 0; k < s->edit_count; k++) {
+        e = &s->edits[k];
+        if (e->count == 0 || e->old_len != p->len ||
+            memcmp(e->old_str, str8(p), p->len))
+            continue;
+        atom = JS_NewAtomLen(s->ctx, e->new_str, e->new_len);
+        /* numbers and the engine's own names may compile to something else */
+        if (__JS_AtomIsTaggedInt(atom) || atom < JS_ATOM_END) {
+            JS_FreeAtom(s->ctx, atom);
+            return JS_ATOM_NULL;
+        }
+        e->atom_idx = idx;
+        e->uses = 0;
+        return atom;
+    }
+    return JS_ATOM_NULL;
+}
+
+static void bc_edit_use(BCReaderState *s, uint32_t idx)
+{
+    int k;
+
+    for(k = 0; k < s->edit_count; k++) {
+        if (s->edits[k].uses >= 0 && s->edits[k].atom_idx == idx)
+            s->edits[k].uses++;
+    }
+}
+
+/* Each edited text must be a string of the bytecode that is used as often as
+   it was edited: else it was not a literal, or something else has the same
+   name. */
+static int bc_check_edits(BCReaderState *s)
+{
+    int k;
+
+    for(k = 0; k < s->edit_count; k++) {
+        if (s->edits[k].count != 0 && s->edits[k].uses != s->edits[k].count) {
+            JS_ThrowSyntaxError(s->ctx, "not the source of this bytecode");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* From a place in the compiled script to that in the one at hand. */
+static size_t bc_edit_pos(BCReaderState *s, size_t pos)
+{
+    BCEdit *e;
+    int k;
+
+    for(k = s->edit_count - 1; k >= 0; k--) {
+        e = &s->edits[k];
+        if (pos >= e->old_pos + e->old_len)
+            return pos - (e->old_pos + e->old_len) + e->new_pos + e->new_len;
+    }
+    return pos;
+}
+
 static int bc_idx_to_atom(BCReaderState *s, JSAtom *patom, uint32_t idx)
 {
     JSAtom atom;
@@ -39604,6 +39841,8 @@ static int bc_idx_to_atom(BCReaderState *s, JSAtom *patom, uint32_t idx)
             return s->error_state = -1;
         }
         atom = JS_DupAtom(s->ctx, s->idx_to_atom[idx]);
+        if (unlikely(s->edit_count != 0))
+            bc_edit_use(s, idx);
     }
     *patom = atom;
     return 0;
@@ -40061,6 +40300,10 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc_read_trace(s, "debug {\n");
     if (bc_get_atom(s, &b->filename))
         goto fail;
+    if (s->filename != JS_ATOM_NULL) {
+        JS_FreeAtom(ctx, b->filename);
+        b->filename = JS_DupAtom(ctx, s->filename);
+    }
     if (bc_get_leb128_int(s, &b->line_num))
         goto fail;
     if (bc_get_leb128_int(s, &b->col_num))
@@ -40090,12 +40333,27 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
             if (bc_get_leb128_int(s, &b->source_pos))
                 goto fail;
             if (b->source_len < 0 || b->source_pos < 0 ||
-                (size_t)b->source_len > s->source_len ||
-                (size_t)b->source_pos > s->source_len - b->source_len) {
+                (size_t)b->source_len > s->old_source_len ||
+                (size_t)b->source_pos > s->old_source_len - b->source_len) {
                 b->source_len = 0;
                 JS_ThrowSyntaxError(ctx, "not the source of this bytecode");
                 goto fail;
             }
+            if (s->edit_count != 0) {
+                size_t end = bc_edit_pos(s, (size_t)b->source_pos +
+                                         b->source_len);
+                b->source_pos = bc_edit_pos(s, b->source_pos);
+                b->source_len = end - b->source_pos;
+            }
+            if (!s->text) {
+                s->text = js_new_script_text(ctx, s->source, s->source_len);
+                if (!s->text)
+                    goto fail;
+            }
+            s->text->ref_count++;
+            b->text = s->text;
+            b->source = s->text->buf + b->source_pos;
+            goto nodebug;
         } else if (s->ptr_last) {
             s->ptr_last += b->source_len;  /* omit source code hex dump */
         }
@@ -40103,9 +40361,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
         b->source = js_mallocz(ctx, b->source_len + 1);
         if (!b->source)
             goto fail;
-        if (s->source_pos)
-            memcpy(b->source, s->source + b->source_pos, b->source_len);
-        else if (bc_get_buf(s, b->source, b->source_len))
+        if (bc_get_buf(s, b->source, b->source_len))
             goto fail;
     }
     bc_read_trace(s, "}\n");
@@ -40740,7 +40996,14 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
             p = JS_ReadString(s);
             if (!p)
                 return -1;
-            atom = __JS_NewAtom(s->ctx->rt, p, type);
+            atom = JS_ATOM_NULL;
+            if (unlikely(s->edit_count != 0) && type == JS_ATOM_TYPE_STRING) {
+                atom = bc_edit_atom(s, i, p);
+                if (atom != JS_ATOM_NULL)
+                    js_free_string(s->ctx->rt, p);
+            }
+            if (atom == JS_ATOM_NULL)
+                atom = __JS_NewAtom(s->ctx->rt, p, type);
         }
         if (atom == JS_ATOM_NULL)
             return s->error_state = -1;
@@ -40760,6 +41023,9 @@ static void bc_reader_free(BCReaderState *s)
         js_free(s->ctx, s->idx_to_atom);
     }
     js_free(s->ctx, s->objects);
+    js_free(s->ctx, s->edits);
+    JS_FreeAtom(s->ctx, s->filename);
+    js_free_script_text(s->ctx->rt, s->text);
 }
 
 JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
@@ -40770,15 +41036,23 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     const JSObjectSource *os;
 
     memset(s, 0, sizeof(*s));
+    os = NULL;
     if (flags & JS_READ_OBJ_SOURCE_POS) {
         os = (const JSObjectSource *)buf;
-        if (buf_len != sizeof(*os))
+        if (buf_len != sizeof(*os) && buf_len != JS_OBJECT_SOURCE_SAME)
             return JS_ThrowTypeError(ctx, "JSObjectSource expected");
+        if (buf_len != sizeof(*os) || !os->old_source) {
+            s->old_source_len = os->source_len;
+            if (buf_len != sizeof(*os))
+                os = NULL;
+        } else {
+            s->old_source_len = os->old_source_len;
+        }
         s->source_pos = true;
-        s->source = os->source;
-        s->source_len = os->source_len;
-        buf = os->buf;
-        buf_len = os->buf_len;
+        s->source = ((const JSObjectSource *)buf)->source;
+        s->source_len = ((const JSObjectSource *)buf)->source_len;
+        buf_len = ((const JSObjectSource *)buf)->buf_len;
+        buf = ((const JSObjectSource *)buf)->buf;
     }
 
     ctx->binary_object_count += 1;
@@ -40795,10 +41069,22 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
         s->first_atom = JS_ATOM_END;
     else
         s->first_atom = 1;
-    if (JS_ReadObjectAtoms(s)) {
+    if (os && os->filename) {
+        s->filename = JS_NewAtom(ctx, os->filename);
+        if (s->filename == JS_ATOM_NULL)
+            s->error_state = -1;
+    }
+    if (s->error_state ||
+        (os && os->old_source &&
+         bc_find_edits(s, os->old_source, os->old_source_len)) ||
+        JS_ReadObjectAtoms(s)) {
         obj = JS_EXCEPTION;
     } else {
         obj = JS_ReadObjectRec(s);
+        if (!JS_IsException(obj) && bc_check_edits(s)) {
+            JS_FreeValue(ctx, obj);
+            obj = JS_EXCEPTION;
+        }
     }
     if (psab_tab) {
         psab_tab->tab = s->sab_tab;
